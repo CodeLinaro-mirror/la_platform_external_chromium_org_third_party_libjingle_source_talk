@@ -101,7 +101,7 @@ class WebRtcVideoEngineTestFake : public testing::Test,
   bool SetupEngine() {
     bool result = engine_.Init(rtc::Thread::Current());
     if (result) {
-      channel_ = engine_.CreateChannel(voice_channel_);
+      channel_ = engine_.CreateChannel(cricket::VideoOptions(), voice_channel_);
       channel_->SignalMediaError.connect(this,
           &WebRtcVideoEngineTestFake::OnMediaError);
       result = (channel_ != NULL);
@@ -342,7 +342,7 @@ TEST_F(WebRtcVideoEngineTest, WebRtcShouldNotLog) {
 // Tests that we can create and destroy a channel.
 TEST_F(WebRtcVideoEngineTestFake, CreateChannel) {
   EXPECT_TRUE(engine_.Init(rtc::Thread::Current()));
-  channel_ = engine_.CreateChannel(voice_channel_);
+  channel_ = engine_.CreateChannel(cricket::VideoOptions(), voice_channel_);
   EXPECT_TRUE(channel_ != NULL);
   EXPECT_EQ(1, engine_.GetNumOfChannels());
   delete channel_;
@@ -354,7 +354,7 @@ TEST_F(WebRtcVideoEngineTestFake, CreateChannel) {
 TEST_F(WebRtcVideoEngineTestFake, CreateChannelFail) {
   vie_.set_fail_create_channel(true);
   EXPECT_TRUE(engine_.Init(rtc::Thread::Current()));
-  channel_ = engine_.CreateChannel(voice_channel_);
+  channel_ = engine_.CreateChannel(cricket::VideoOptions(), voice_channel_);
   EXPECT_TRUE(channel_ == NULL);
 }
 
@@ -362,7 +362,7 @@ TEST_F(WebRtcVideoEngineTestFake, CreateChannelFail) {
 TEST_F(WebRtcVideoEngineTestFake, AllocateExternalCaptureDeviceFail) {
   vie_.set_fail_alloc_capturer(true);
   EXPECT_TRUE(engine_.Init(rtc::Thread::Current()));
-  channel_ = engine_.CreateChannel(voice_channel_);
+  channel_ = engine_.CreateChannel(cricket::VideoOptions(), voice_channel_);
   EXPECT_TRUE(channel_ == NULL);
 }
 
@@ -944,29 +944,10 @@ TEST_F(WebRtcVideoEngineTestFake, LeakyBucketTest) {
   int first_send_channel = vie_.GetLastChannel();
   EXPECT_TRUE(vie_.GetTransmissionSmoothingStatus(first_send_channel));
 
-  // Disable the experiment and verify.
-  cricket::VideoOptions options;
-  options.conference_mode.Set(true);
-  options.video_leaky_bucket.Set(false);
-  EXPECT_TRUE(channel_->SetOptions(options));
-  EXPECT_FALSE(vie_.GetTransmissionSmoothingStatus(first_send_channel));
-
-  // Add a receive channel and verify leaky bucket isn't enabled.
-  EXPECT_TRUE(channel_->AddRecvStream(cricket::StreamParams::CreateLegacy(2)));
-  int recv_channel_num = vie_.GetLastChannel();
-  EXPECT_NE(first_send_channel, recv_channel_num);
-  EXPECT_FALSE(vie_.GetTransmissionSmoothingStatus(recv_channel_num));
-
-  // Add a new send stream and verify leaky bucket is disabled from start.
+  // Add a new send stream and verify leaky bucket is enabled.
   EXPECT_TRUE(channel_->AddSendStream(cricket::StreamParams::CreateLegacy(3)));
   int second_send_channel = vie_.GetLastChannel();
   EXPECT_NE(first_send_channel, second_send_channel);
-  EXPECT_FALSE(vie_.GetTransmissionSmoothingStatus(second_send_channel));
-
-  // Reenable leaky bucket.
-  options.video_leaky_bucket.Set(true);
-  EXPECT_TRUE(channel_->SetOptions(options));
-  EXPECT_TRUE(vie_.GetTransmissionSmoothingStatus(first_send_channel));
   EXPECT_TRUE(vie_.GetTransmissionSmoothingStatus(second_send_channel));
 }
 
@@ -1037,8 +1018,9 @@ TEST_F(WebRtcVideoEngineTestFake, BufferedModeLatency) {
 
 TEST_F(WebRtcVideoEngineTestFake, AdditiveVideoOptions) {
   EXPECT_TRUE(SetupEngine());
-
   EXPECT_TRUE(channel_->AddSendStream(cricket::StreamParams::CreateLegacy(1)));
+  channel_->SetSendCodecs(engine_.codecs());
+
   int first_send_channel = vie_.GetLastChannel();
   EXPECT_EQ(0, vie_.GetSenderTargetDelay(first_send_channel));
   EXPECT_EQ(0, vie_.GetReceiverTargetDelay(first_send_channel));
@@ -1050,20 +1032,16 @@ TEST_F(WebRtcVideoEngineTestFake, AdditiveVideoOptions) {
   EXPECT_EQ(100, vie_.GetReceiverTargetDelay(first_send_channel));
   EXPECT_TRUE(vie_.GetTransmissionSmoothingStatus(first_send_channel));
 
+  int kBoostedStartBandwidthKbps = 1000;
   cricket::VideoOptions options2;
-  options2.video_leaky_bucket.Set(false);
+  options2.video_start_bitrate.Set(kBoostedStartBandwidthKbps);
   EXPECT_TRUE(channel_->SetOptions(options2));
-  EXPECT_FALSE(vie_.GetTransmissionSmoothingStatus(first_send_channel));
-  // The buffered_mode_latency still takes effect.
+  // Check that start bitrate has changed to the new value.
+  VerifyVP8SendCodec(first_send_channel, kVP8Codec.width, kVP8Codec.height, 0,
+      kMaxBandwidthKbps, kMinBandwidthKbps, kBoostedStartBandwidthKbps);
+  // The buffered_mode_latency should still take effect.
   EXPECT_EQ(100, vie_.GetSenderTargetDelay(first_send_channel));
   EXPECT_EQ(100, vie_.GetReceiverTargetDelay(first_send_channel));
-
-  options1.buffered_mode_latency.Set(50);
-  EXPECT_TRUE(channel_->SetOptions(options1));
-  EXPECT_EQ(50, vie_.GetSenderTargetDelay(first_send_channel));
-  EXPECT_EQ(50, vie_.GetReceiverTargetDelay(first_send_channel));
-  // The video_leaky_bucket still takes effect.
-  EXPECT_FALSE(vie_.GetTransmissionSmoothingStatus(first_send_channel));
 }
 
 TEST_F(WebRtcVideoEngineTestFake, SetCpuOveruseOptionsWithCaptureJitterMethod) {
@@ -2311,7 +2289,8 @@ TEST_F(WebRtcVideoEngineTest, DISABLED_CheckCoInitialize) {
 
 TEST_F(WebRtcVideoEngineTest, CreateChannel) {
   EXPECT_TRUE(engine_.Init(rtc::Thread::Current()));
-  cricket::VideoMediaChannel* channel = engine_.CreateChannel(NULL);
+  cricket::VideoMediaChannel* channel =
+      engine_.CreateChannel(cricket::VideoOptions(), NULL);
   EXPECT_TRUE(channel != NULL);
   delete channel;
 }
