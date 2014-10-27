@@ -495,7 +495,7 @@ class VideoMediaChannelTest : public testing::Test,
   virtual void SetUp() {
     cricket::Device device("test", "device");
     EXPECT_TRUE(engine_.Init(rtc::Thread::Current()));
-    channel_.reset(engine_.CreateChannel(NULL));
+    channel_.reset(engine_.CreateChannel(cricket::VideoOptions(), NULL));
     EXPECT_TRUE(channel_.get() != NULL);
     ConnectVideoChannelError();
     network_interface_.SetDestination(channel_.get());
@@ -1010,7 +1010,6 @@ class VideoMediaChannelTest : public testing::Test,
 
   // Test that we can set the bandwidth.
   void SetSendBandwidth() {
-    EXPECT_TRUE(channel_->SetStartSendBandwidth(64 * 1024));
     EXPECT_TRUE(channel_->SetMaxSendBandwidth(-1));  // <= 0 means unlimited.
     EXPECT_TRUE(channel_->SetMaxSendBandwidth(128 * 1024));
   }

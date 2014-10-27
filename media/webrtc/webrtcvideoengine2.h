@@ -37,8 +37,10 @@
 #include "talk/media/webrtc/webrtcvideodecoderfactory.h"
 #include "talk/media/webrtc/webrtcvideoencoderfactory.h"
 #include "webrtc/base/cpumonitor.h"
+#include "webrtc/base/criticalsection.h"
 #include "webrtc/base/scoped_ptr.h"
 #include "webrtc/base/thread_annotations.h"
+#include "webrtc/call.h"
 #include "webrtc/common_video/interface/i420_video_frame.h"
 #include "webrtc/transport.h"
 #include "webrtc/video_receive_stream.h"
@@ -46,7 +48,6 @@
 #include "webrtc/video_send_stream.h"
 
 namespace webrtc {
-class Call;
 class VideoCaptureModule;
 class VideoDecoder;
 class VideoEncoder;
@@ -71,7 +72,6 @@ class WebRtcDecoderObserver;
 class WebRtcEncoderObserver;
 class WebRtcLocalStreamInfo;
 class WebRtcRenderAdapter;
-class WebRtcVideoChannel2;
 class WebRtcVideoChannelRecvInfo;
 class WebRtcVideoChannelSendInfo;
 class WebRtcVoiceEngine;
@@ -79,8 +79,6 @@ class WebRtcVoiceEngine;
 struct CapturedFrame;
 struct Device;
 
-class WebRtcVideoEngine2;
-class WebRtcVideoChannel2;
 class WebRtcVideoRenderer;
 
 class UnsignalledSsrcHandler {
@@ -116,29 +114,30 @@ class WebRtcVideoEncoderFactory2 {
       const VideoOptions& options,
       size_t num_streams);
 
-  virtual webrtc::VideoEncoder* CreateVideoEncoder(
-      const VideoCodec& codec,
-      const VideoOptions& options);
-
   virtual void* CreateVideoEncoderSettings(const VideoCodec& codec,
                                            const VideoOptions& options);
 
   virtual void DestroyVideoEncoderSettings(const VideoCodec& codec,
                                            void* encoder_settings);
+};
 
-  virtual bool SupportsCodec(const cricket::VideoCodec& codec);
+// CallFactory, overridden for testing to verify that webrtc::Call is configured
+// properly.
+class WebRtcCallFactory {
+ public:
+  virtual ~WebRtcCallFactory();
+  virtual webrtc::Call* CreateCall(const webrtc::Call::Config& config);
 };
 
 // WebRtcVideoEngine2 is used for the new native WebRTC Video API (webrtc:1667).
-class WebRtcVideoEngine2 : public sigslot::has_slots<>,
-                           public WebRtcVideoEncoderFactory::Observer {
+class WebRtcVideoEngine2 : public sigslot::has_slots<> {
  public:
   // Creates the WebRtcVideoEngine2 with internal VideoCaptureModule.
   WebRtcVideoEngine2();
   virtual ~WebRtcVideoEngine2();
 
-  // Use a custom WebRtcVideoChannelFactory (for testing purposes).
-  void SetChannelFactory(WebRtcVideoChannelFactory* channel_factory);
+  // Used for testing to be able to check and use the webrtc::Call config.
+  void SetCallFactory(WebRtcCallFactory* call_factory);
 
   // Basic video engine implementation.
   bool Init(rtc::Thread* worker_thread);
@@ -148,7 +147,8 @@ class WebRtcVideoEngine2 : public sigslot::has_slots<>,
   bool SetDefaultEncoderConfig(const VideoEncoderConfig& config);
   VideoEncoderConfig GetDefaultEncoderConfig() const;
 
-  WebRtcVideoChannel2* CreateChannel(VoiceMediaChannel* voice_channel);
+  WebRtcVideoChannel2* CreateChannel(const VideoOptions& options,
+                                     VoiceMediaChannel* voice_channel);
 
   const std::vector<VideoCodec>& codecs() const;
   const std::vector<RtpHeaderExtension>& rtp_header_extensions() const;
@@ -185,7 +185,7 @@ class WebRtcVideoEngine2 : public sigslot::has_slots<>,
   virtual WebRtcVideoEncoderFactory2* GetVideoEncoderFactory();
 
  private:
-  virtual void OnCodecsAvailable() OVERRIDE;
+  std::vector<VideoCodec> GetSupportedCodecs() const;
 
   rtc::Thread* worker_thread_;
   WebRtcVoiceEngine* voice_engine_;
@@ -195,13 +195,11 @@ class WebRtcVideoEngine2 : public sigslot::has_slots<>,
 
   bool initialized_;
 
-  // Critical section to protect the media processor register/unregister
-  // while processing a frame
-  rtc::CriticalSection signal_media_critical_;
-
   rtc::scoped_ptr<rtc::CpuMonitor> cpu_monitor_;
-  WebRtcVideoChannelFactory* channel_factory_;
   WebRtcVideoEncoderFactory2 default_video_encoder_factory_;
+
+  WebRtcCallFactory default_call_factory_;
+  WebRtcCallFactory* call_factory_;
 
   WebRtcVideoDecoderFactory* external_decoder_factory_;
   WebRtcVideoEncoderFactory* external_encoder_factory_;
@@ -209,15 +207,13 @@ class WebRtcVideoEngine2 : public sigslot::has_slots<>,
 
 class WebRtcVideoChannel2 : public rtc::MessageHandler,
                             public VideoMediaChannel,
-                            public webrtc::newapi::Transport {
+                            public webrtc::newapi::Transport,
+                            public webrtc::LoadObserver {
  public:
-  WebRtcVideoChannel2(WebRtcVideoEngine2* engine,
+  WebRtcVideoChannel2(WebRtcCallFactory* call_factory,
                       VoiceMediaChannel* voice_channel,
-                      WebRtcVideoEncoderFactory2* encoder_factory);
-  // For testing purposes insert a pre-constructed call to verify that
-  // WebRtcVideoChannel2 calls the correct corresponding methods.
-  WebRtcVideoChannel2(webrtc::Call* call,
-                      WebRtcVideoEngine2* engine,
+                      WebRtcVideoEncoderFactory* external_encoder_factory,
+                      WebRtcVideoDecoderFactory* external_decoder_factory,
                       WebRtcVideoEncoderFactory2* encoder_factory);
   ~WebRtcVideoChannel2();
   bool Init();
@@ -257,7 +253,6 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
       const std::vector<RtpHeaderExtension>& extensions) OVERRIDE;
   virtual bool SetSendRtpHeaderExtensions(
       const std::vector<RtpHeaderExtension>& extensions) OVERRIDE;
-  virtual bool SetStartSendBandwidth(int bps) OVERRIDE;
   virtual bool SetMaxSendBandwidth(int bps) OVERRIDE;
   virtual bool SetOptions(const VideoOptions& options) OVERRIDE;
   virtual bool GetOptions(VideoOptions* options) const OVERRIDE {
@@ -268,6 +263,8 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
   virtual void UpdateAspectRatio(int ratio_w, int ratio_h) OVERRIDE;
 
   virtual void OnMessage(rtc::Message* msg) OVERRIDE;
+
+  virtual void OnLoadUpdate(Load load) OVERRIDE;
 
   // Implemented for VideoMediaChannelTest.
   bool sending() const { return sending_; }
@@ -292,6 +289,7 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
    public:
     WebRtcVideoSendStream(
         webrtc::Call* call,
+        WebRtcVideoEncoderFactory* external_encoder_factory,
         WebRtcVideoEncoderFactory2* encoder_factory,
         const VideoOptions& options,
         const Settable<VideoCodecSettings>& codec_settings,
@@ -315,6 +313,9 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
 
     VideoSenderInfo GetVideoSenderInfo();
 
+    void OnCpuResolutionRequest(
+        CoordinatedVideoAdapter::AdaptRequest adapt_request);
+
    private:
     // Parameters needed to reconstruct the underlying stream.
     // webrtc::VideoSendStream doesn't support setting a lot of options on the
@@ -334,6 +335,19 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
       webrtc::VideoEncoderConfig encoder_config;
     };
 
+    struct AllocatedEncoder {
+      AllocatedEncoder(webrtc::VideoEncoder* encoder,
+                       webrtc::VideoCodecType type,
+                       bool external)
+          : encoder(encoder), type(type), external(external) {}
+      webrtc::VideoEncoder* encoder;
+      webrtc::VideoCodecType type;
+      bool external;
+    };
+
+    AllocatedEncoder CreateVideoEncoder(const VideoCodec& codec)
+        EXCLUSIVE_LOCKS_REQUIRED(lock_);
+    void DestroyVideoEncoder(AllocatedEncoder* encoder);
     void SetCodecAndOptions(const VideoCodecSettings& codec,
                             const VideoOptions& options)
         EXCLUSIVE_LOCKS_REQUIRED(lock_);
@@ -343,11 +357,13 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
         EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
     webrtc::Call* const call_;
+    WebRtcVideoEncoderFactory* const external_encoder_factory_;
     WebRtcVideoEncoderFactory2* const encoder_factory_;
 
     rtc::CriticalSection lock_;
     webrtc::VideoSendStream* stream_ GUARDED_BY(lock_);
     VideoSendStreamParameters parameters_ GUARDED_BY(lock_);
+    AllocatedEncoder allocated_encoder_ GUARDED_BY(lock_);
 
     VideoCapturer* capturer_ GUARDED_BY(lock_);
     bool sending_ GUARDED_BY(lock_);
@@ -416,18 +432,25 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
   uint32_t rtcp_receiver_report_ssrc_;
   bool sending_;
   rtc::scoped_ptr<webrtc::Call> call_;
+  WebRtcCallFactory* call_factory_;
+
   uint32_t default_send_ssrc_;
 
   DefaultUnsignalledSsrcHandler default_unsignalled_ssrc_handler_;
   UnsignalledSsrcHandler* const unsignalled_ssrc_handler_;
 
+  rtc::CriticalSection stream_crit_;
   // Using primary-ssrc (first ssrc) as key.
-  std::map<uint32, WebRtcVideoSendStream*> send_streams_;
-  std::map<uint32, WebRtcVideoReceiveStream*> receive_streams_;
+  std::map<uint32, WebRtcVideoSendStream*> send_streams_
+      GUARDED_BY(stream_crit_);
+  std::map<uint32, WebRtcVideoReceiveStream*> receive_streams_
+      GUARDED_BY(stream_crit_);
 
   Settable<VideoCodecSettings> send_codec_;
   std::vector<webrtc::RtpExtension> send_rtp_extensions_;
 
+  WebRtcVideoEncoderFactory* const external_encoder_factory_;
+  WebRtcVideoDecoderFactory* const external_decoder_factory_;
   WebRtcVideoEncoderFactory2* const encoder_factory_;
   std::vector<VideoCodecSettings> recv_codecs_;
   std::vector<webrtc::RtpExtension> recv_rtp_extensions_;

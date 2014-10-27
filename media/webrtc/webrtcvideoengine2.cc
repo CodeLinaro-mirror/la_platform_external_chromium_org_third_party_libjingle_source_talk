@@ -49,6 +49,65 @@
   ASSERT(false)
 
 namespace cricket {
+namespace {
+
+static bool CodecNameMatches(const std::string& name1,
+                             const std::string& name2) {
+  return _stricmp(name1.c_str(), name2.c_str()) == 0;
+}
+
+// True if codec is supported by a software implementation that's always
+// available.
+static bool CodecIsInternallySupported(const std::string& codec_name) {
+  return CodecNameMatches(codec_name, kVp8CodecName);
+}
+
+static std::string CodecVectorToString(const std::vector<VideoCodec>& codecs) {
+  std::stringstream out;
+  out << '{';
+  for (size_t i = 0; i < codecs.size(); ++i) {
+    out << codecs[i].ToString();
+    if (i != codecs.size() - 1) {
+      out << ", ";
+    }
+  }
+  out << '}';
+  return out.str();
+}
+
+static bool ValidateCodecFormats(const std::vector<VideoCodec>& codecs) {
+  bool has_video = false;
+  for (size_t i = 0; i < codecs.size(); ++i) {
+    if (!codecs[i].ValidateCodecFormat()) {
+      return false;
+    }
+    if (codecs[i].GetCodecType() == VideoCodec::CODEC_VIDEO) {
+      has_video = true;
+    }
+  }
+  if (!has_video) {
+    LOG(LS_ERROR) << "Setting codecs without a video codec is invalid: "
+                  << CodecVectorToString(codecs);
+    return false;
+  }
+  return true;
+}
+
+static std::string RtpExtensionsToString(
+    const std::vector<RtpHeaderExtension>& extensions) {
+  std::stringstream out;
+  out << '{';
+  for (size_t i = 0; i < extensions.size(); ++i) {
+    out << "{" << extensions[i].uri << ": " << extensions[i].id << "}";
+    if (i != extensions.size() - 1) {
+      out << ", ";
+    }
+  }
+  out << '}';
+  return out.str();
+}
+
+}  // namespace
 
 // This constant is really an on/off, lower-level configurable NACK history
 // duration hasn't been implemented.
@@ -58,6 +117,13 @@ static const int kDefaultQpMax = 56;
 
 static const int kDefaultRtcpReceiverReportSsrc = 1;
 
+// External video encoders are given payloads 120-127. This also means that we
+// only support up to 8 external payload types.
+static const int kExternalVideoPayloadTypeBase = 120;
+#ifndef NDEBUG
+static const size_t kMaxExternalVideoCodecs = 8;
+#endif
+
 struct VideoCodecPref {
   int payload_type;
   int width;
@@ -65,6 +131,8 @@ struct VideoCodecPref {
   const char* name;
   int rtx_payload_type;
 } kDefaultVideoCodecPref = {100, 640, 400, kVp8CodecName, 96};
+
+const char kH264CodecName[] = "H264";
 
 VideoCodecPref kRedPref = {116, -1, -1, kRedCodecName, -1};
 VideoCodecPref kUlpfecPref = {117, -1, -1, kUlpfecCodecName, -1};
@@ -169,7 +237,6 @@ std::vector<webrtc::VideoStream> WebRtcVideoEncoderFactory2::CreateVideoStreams(
     const VideoCodec& codec,
     const VideoOptions& options,
     size_t num_streams) {
-  assert(SupportsCodec(codec));
   if (num_streams != 1) {
     LOG(LS_ERROR) << "Unsupported number of streams: " << num_streams;
     return std::vector<webrtc::VideoStream>();
@@ -196,24 +263,10 @@ std::vector<webrtc::VideoStream> WebRtcVideoEncoderFactory2::CreateVideoStreams(
   return streams;
 }
 
-webrtc::VideoEncoder* WebRtcVideoEncoderFactory2::CreateVideoEncoder(
-    const VideoCodec& codec,
-    const VideoOptions& options) {
-  assert(SupportsCodec(codec));
-  if (_stricmp(codec.name.c_str(), kVp8CodecName) == 0) {
-    return webrtc::VideoEncoder::Create(webrtc::VideoEncoder::kVp8);
-  }
-  // This shouldn't happen, we should be able to create encoders for all codecs
-  // we support.
-  assert(false);
-  return NULL;
-}
-
 void* WebRtcVideoEncoderFactory2::CreateVideoEncoderSettings(
     const VideoCodec& codec,
     const VideoOptions& options) {
-  assert(SupportsCodec(codec));
-  if (_stricmp(codec.name.c_str(), kVp8CodecName) == 0) {
+  if (CodecNameMatches(codec.name, kVp8CodecName)) {
     webrtc::VideoCodecVP8* settings = new webrtc::VideoCodecVP8(
         webrtc::VideoEncoder::GetDefaultVp8Settings());
     options.video_noise_reduction.Get(&settings->denoisingOn);
@@ -225,17 +278,12 @@ void* WebRtcVideoEncoderFactory2::CreateVideoEncoderSettings(
 void WebRtcVideoEncoderFactory2::DestroyVideoEncoderSettings(
     const VideoCodec& codec,
     void* encoder_settings) {
-  assert(SupportsCodec(codec));
   if (encoder_settings == NULL) {
     return;
   }
-  if (_stricmp(codec.name.c_str(), kVp8CodecName) == 0) {
+  if (CodecNameMatches(codec.name, kVp8CodecName)) {
     delete reinterpret_cast<webrtc::VideoCodecVP8*>(encoder_settings);
   }
-}
-
-bool WebRtcVideoEncoderFactory2::SupportsCodec(const VideoCodec& codec) {
-  return _stricmp(codec.name.c_str(), kVp8CodecName) == 0;
 }
 
 DefaultUnsignalledSsrcHandler::DefaultUnsignalledSsrcHandler()
@@ -261,6 +309,13 @@ UnsignalledSsrcHandler::Action DefaultUnsignalledSsrcHandler::OnUnsignalledSsrc(
   return kDeliverPacket;
 }
 
+WebRtcCallFactory::~WebRtcCallFactory() {
+}
+webrtc::Call* WebRtcCallFactory::CreateCall(
+    const webrtc::Call::Config& config) {
+  return webrtc::Call::Create(config);
+}
+
 VideoRenderer* DefaultUnsignalledSsrcHandler::GetDefaultRenderer() const {
   return default_renderer_;
 }
@@ -277,17 +332,17 @@ void DefaultUnsignalledSsrcHandler::SetDefaultRenderer(
 WebRtcVideoEngine2::WebRtcVideoEngine2()
     : worker_thread_(NULL),
       voice_engine_(NULL),
-      video_codecs_(DefaultVideoCodecs()),
       default_codec_format_(kDefaultVideoCodecPref.width,
                             kDefaultVideoCodecPref.height,
                             FPS_TO_INTERVAL(kDefaultFramerate),
                             FOURCC_ANY),
       initialized_(false),
       cpu_monitor_(new rtc::CpuMonitor(NULL)),
-      channel_factory_(NULL),
+      call_factory_(&default_call_factory_),
       external_decoder_factory_(NULL),
       external_encoder_factory_(NULL) {
   LOG(LS_INFO) << "WebRtcVideoEngine2::WebRtcVideoEngine2()";
+  video_codecs_ = GetSupportedCodecs();
   rtp_header_extensions_.push_back(
       RtpHeaderExtension(kRtpTimestampOffsetHeaderExtension,
                          kRtpTimestampOffsetHeaderExtensionDefaultId));
@@ -296,17 +351,17 @@ WebRtcVideoEngine2::WebRtcVideoEngine2()
                          kRtpAbsoluteSenderTimeHeaderExtensionDefaultId));
 }
 
-void WebRtcVideoEngine2::SetChannelFactory(
-    WebRtcVideoChannelFactory* channel_factory) {
-  channel_factory_ = channel_factory;
-}
-
 WebRtcVideoEngine2::~WebRtcVideoEngine2() {
   LOG(LS_INFO) << "WebRtcVideoEngine2::~WebRtcVideoEngine2";
 
   if (initialized_) {
     Terminate();
   }
+}
+
+void WebRtcVideoEngine2::SetCallFactory(WebRtcCallFactory* call_factory) {
+  assert(!initialized_);
+  call_factory_ = call_factory;
 }
 
 bool WebRtcVideoEngine2::Init(rtc::Thread* worker_thread) {
@@ -338,7 +393,7 @@ bool WebRtcVideoEngine2::SetDefaultEncoderConfig(
     const VideoEncoderConfig& config) {
   const VideoCodec& codec = config.max_codec;
   // TODO(pbos): Make use of external encoder factory.
-  if (!GetVideoEncoderFactory()->SupportsCodec(codec)) {
+  if (!CodecIsInternallySupported(codec.name)) {
     LOG(LS_ERROR) << "SetDefaultEncoderConfig, codec not supported:"
                   << codec.ToString();
     return false;
@@ -359,19 +414,23 @@ VideoEncoderConfig WebRtcVideoEngine2::GetDefaultEncoderConfig() const {
 }
 
 WebRtcVideoChannel2* WebRtcVideoEngine2::CreateChannel(
+    const VideoOptions& options,
     VoiceMediaChannel* voice_channel) {
+  assert(initialized_);
   LOG(LS_INFO) << "CreateChannel: "
                << (voice_channel != NULL ? "With" : "Without")
                << " voice channel.";
   WebRtcVideoChannel2* channel =
-      channel_factory_ != NULL
-          ? channel_factory_->Create(this, voice_channel)
-          : new WebRtcVideoChannel2(
-                this, voice_channel, GetVideoEncoderFactory());
+      new WebRtcVideoChannel2(call_factory_,
+                              voice_channel,
+                              external_encoder_factory_,
+                              external_decoder_factory_,
+                              GetVideoEncoderFactory());
   if (!channel->Init()) {
     delete channel;
     return NULL;
   }
+  channel->SetOptions(options);
   channel->SetRecvCodecs(video_codecs_);
   return channel;
 }
@@ -397,26 +456,16 @@ void WebRtcVideoEngine2::SetLogging(int min_sev, const char* filter) {
 
 void WebRtcVideoEngine2::SetExternalDecoderFactory(
     WebRtcVideoDecoderFactory* decoder_factory) {
+  assert(!initialized_);
   external_decoder_factory_ = decoder_factory;
 }
 
 void WebRtcVideoEngine2::SetExternalEncoderFactory(
     WebRtcVideoEncoderFactory* encoder_factory) {
-  if (external_encoder_factory_ == encoder_factory) {
-    return;
-  }
-  if (external_encoder_factory_) {
-    external_encoder_factory_->RemoveObserver(this);
-  }
+  assert(!initialized_);
   external_encoder_factory_ = encoder_factory;
-  if (external_encoder_factory_) {
-    external_encoder_factory_->AddObserver(this);
-  }
 
-  // Invoke OnCodecAvailable() here in case the list of codecs is already
-  // available when the encoder factory is installed. If not the encoder
-  // factory will invoke the callback later when the codecs become available.
-  OnCodecsAvailable();
+  video_codecs_ = GetSupportedCodecs();
 }
 
 bool WebRtcVideoEngine2::EnableTimedRender() {
@@ -506,9 +555,35 @@ WebRtcVideoEncoderFactory2* WebRtcVideoEngine2::GetVideoEncoderFactory() {
   return &default_video_encoder_factory_;
 }
 
-void WebRtcVideoEngine2::OnCodecsAvailable() {
-  // TODO(pbos): Implement.
+std::vector<VideoCodec> WebRtcVideoEngine2::GetSupportedCodecs() const {
+  std::vector<VideoCodec> supported_codecs = DefaultVideoCodecs();
+
+  if (external_encoder_factory_ == NULL) {
+    return supported_codecs;
+  }
+
+  assert(external_encoder_factory_->codecs().size() <= kMaxExternalVideoCodecs);
+  const std::vector<WebRtcVideoEncoderFactory::VideoCodec>& codecs =
+      external_encoder_factory_->codecs();
+  for (size_t i = 0; i < codecs.size(); ++i) {
+    // Don't add internally-supported codecs twice.
+    if (CodecIsInternallySupported(codecs[i].name)) {
+      continue;
+    }
+
+    VideoCodec codec(kExternalVideoPayloadTypeBase + static_cast<int>(i),
+                     codecs[i].name,
+                     codecs[i].max_width,
+                     codecs[i].max_height,
+                     codecs[i].max_fps,
+                     0);
+
+    AddDefaultFeedbackParams(&codec);
+    supported_codecs.push_back(codec);
+  }
+  return supported_codecs;
 }
+
 // Thin map between VideoFrame and an existing webrtc::I420VideoFrame
 // to avoid having to copy the rendered VideoFrame prematurely.
 // This implementation is only safe to use in a const context and should never
@@ -668,39 +743,32 @@ class WebRtcVideoRenderFrame : public VideoFrame {
 };
 
 WebRtcVideoChannel2::WebRtcVideoChannel2(
-    WebRtcVideoEngine2* engine,
+    WebRtcCallFactory* call_factory,
     VoiceMediaChannel* voice_channel,
+    WebRtcVideoEncoderFactory* external_encoder_factory,
+    WebRtcVideoDecoderFactory* external_decoder_factory,
     WebRtcVideoEncoderFactory2* encoder_factory)
     : unsignalled_ssrc_handler_(&default_unsignalled_ssrc_handler_),
+      external_encoder_factory_(external_encoder_factory),
+      external_decoder_factory_(external_decoder_factory),
       encoder_factory_(encoder_factory) {
   // TODO(pbos): Connect the video and audio with |voice_channel|.
   webrtc::Call::Config config(this);
-  Construct(webrtc::Call::Create(config), engine);
-}
+  config.overuse_callback = this;
+  call_.reset(call_factory->CreateCall(config));
 
-WebRtcVideoChannel2::WebRtcVideoChannel2(
-    webrtc::Call* call,
-    WebRtcVideoEngine2* engine,
-    WebRtcVideoEncoderFactory2* encoder_factory)
-    : unsignalled_ssrc_handler_(&default_unsignalled_ssrc_handler_),
-      encoder_factory_(encoder_factory) {
-  Construct(call, engine);
-}
-
-void WebRtcVideoChannel2::Construct(webrtc::Call* call,
-                                    WebRtcVideoEngine2* engine) {
   rtcp_receiver_report_ssrc_ = kDefaultRtcpReceiverReportSsrc;
   sending_ = false;
-  call_.reset(call);
   default_send_ssrc_ = 0;
 
   SetDefaultOptions();
 }
 
 void WebRtcVideoChannel2::SetDefaultOptions() {
-  options_.video_noise_reduction.Set(true);
-  options_.use_payload_padding.Set(false);
+  options_.cpu_overuse_detection.Set(false);
   options_.suspend_below_min_bitrate.Set(false);
+  options_.use_payload_padding.Set(false);
+  options_.video_noise_reduction.Set(true);
 }
 
 WebRtcVideoChannel2::~WebRtcVideoChannel2() {
@@ -721,55 +789,6 @@ WebRtcVideoChannel2::~WebRtcVideoChannel2() {
 
 bool WebRtcVideoChannel2::Init() { return true; }
 
-namespace {
-
-static std::string CodecVectorToString(const std::vector<VideoCodec>& codecs) {
-  std::stringstream out;
-  out << '{';
-  for (size_t i = 0; i < codecs.size(); ++i) {
-    out << codecs[i].ToString();
-    if (i != codecs.size() - 1) {
-      out << ", ";
-    }
-  }
-  out << '}';
-  return out.str();
-}
-
-static bool ValidateCodecFormats(const std::vector<VideoCodec>& codecs) {
-  bool has_video = false;
-  for (size_t i = 0; i < codecs.size(); ++i) {
-    if (!codecs[i].ValidateCodecFormat()) {
-      return false;
-    }
-    if (codecs[i].GetCodecType() == VideoCodec::CODEC_VIDEO) {
-      has_video = true;
-    }
-  }
-  if (!has_video) {
-    LOG(LS_ERROR) << "Setting codecs without a video codec is invalid: "
-                  << CodecVectorToString(codecs);
-    return false;
-  }
-  return true;
-}
-
-static std::string RtpExtensionsToString(
-    const std::vector<RtpHeaderExtension>& extensions) {
-  std::stringstream out;
-  out << '{';
-  for (size_t i = 0; i < extensions.size(); ++i) {
-    out << "{" << extensions[i].uri << ": " << extensions[i].id << "}";
-    if (i != extensions.size() - 1) {
-      out << ", ";
-    }
-  }
-  out << '}';
-  return out.str();
-}
-
-}  // namespace
-
 bool WebRtcVideoChannel2::SetRecvCodecs(const std::vector<VideoCodec>& codecs) {
   LOG(LS_INFO) << "SetRecvCodecs: " << CodecVectorToString(codecs);
   if (!ValidateCodecFormats(codecs)) {
@@ -785,7 +804,7 @@ bool WebRtcVideoChannel2::SetRecvCodecs(const std::vector<VideoCodec>& codecs) {
   // TODO(pbos): Add a decoder factory which controls supported codecs.
   // Blocked on webrtc:2854.
   for (size_t i = 0; i < mapped_codecs.size(); ++i) {
-    if (_stricmp(mapped_codecs[i].codec.name.c_str(), kVp8CodecName) != 0) {
+    if (!CodecNameMatches(mapped_codecs[i].codec.name, kVp8CodecName)) {
       LOG(LS_ERROR) << "SetRecvCodecs called with unsupported codec: '"
                     << mapped_codecs[i].codec.name << "'";
       return false;
@@ -794,6 +813,7 @@ bool WebRtcVideoChannel2::SetRecvCodecs(const std::vector<VideoCodec>& codecs) {
 
   recv_codecs_ = mapped_codecs;
 
+  rtc::CritScope stream_lock(&stream_crit_);
   for (std::map<uint32, WebRtcVideoReceiveStream*>::iterator it =
            receive_streams_.begin();
        it != receive_streams_.end();
@@ -821,6 +841,7 @@ bool WebRtcVideoChannel2::SetSendCodecs(const std::vector<VideoCodec>& codecs) {
   send_codec_.Set(supported_codecs.front());
   LOG(LS_INFO) << "Using codec: " << supported_codecs.front().codec.ToString();
 
+  rtc::CritScope stream_lock(&stream_crit_);
   for (std::map<uint32, WebRtcVideoSendStream*>::iterator it =
            send_streams_.begin();
        it != send_streams_.end();
@@ -846,6 +867,7 @@ bool WebRtcVideoChannel2::SetSendStreamFormat(uint32 ssrc,
                                               const VideoFormat& format) {
   LOG(LS_VERBOSE) << "SetSendStreamFormat:" << ssrc << " -> "
                   << format.ToString();
+  rtc::CritScope stream_lock(&stream_crit_);
   if (send_streams_.find(ssrc) == send_streams_.end()) {
     return false;
   }
@@ -884,6 +906,7 @@ bool WebRtcVideoChannel2::AddSendStream(const StreamParams& sp) {
   assert(ssrc != 0);
   // TODO(pbos): Make sure none of sp.ssrcs are used, not just the identifying
   // ssrc.
+  rtc::CritScope stream_lock(&stream_crit_);
   if (send_streams_.find(ssrc) != send_streams_.end()) {
     LOG(LS_ERROR) << "Send stream with ssrc '" << ssrc << "' already exists.";
     return false;
@@ -902,6 +925,7 @@ bool WebRtcVideoChannel2::AddSendStream(const StreamParams& sp) {
 
   WebRtcVideoSendStream* stream =
       new WebRtcVideoSendStream(call_.get(),
+                                external_encoder_factory_,
                                 encoder_factory_,
                                 options_,
                                 send_codec_,
@@ -936,14 +960,20 @@ bool WebRtcVideoChannel2::RemoveSendStream(uint32 ssrc) {
     ssrc = default_send_ssrc_;
   }
 
-  std::map<uint32, WebRtcVideoSendStream*>::iterator it =
-      send_streams_.find(ssrc);
-  if (it == send_streams_.end()) {
-    return false;
+  WebRtcVideoSendStream* removed_stream;
+  {
+    rtc::CritScope stream_lock(&stream_crit_);
+    std::map<uint32, WebRtcVideoSendStream*>::iterator it =
+        send_streams_.find(ssrc);
+    if (it == send_streams_.end()) {
+      return false;
+    }
+
+    removed_stream = it->second;
+    send_streams_.erase(it);
   }
 
-  delete it->second;
-  send_streams_.erase(it);
+  delete removed_stream;
 
   if (ssrc == default_send_ssrc_) {
     default_send_ssrc_ = 0;
@@ -960,6 +990,7 @@ bool WebRtcVideoChannel2::AddRecvStream(const StreamParams& sp) {
   assert(ssrc != 0);  // TODO(pbos): Is this ever valid?
 
   // TODO(pbos): Check if any of the SSRCs overlap.
+  rtc::CritScope stream_lock(&stream_crit_);
   if (receive_streams_.find(ssrc) != receive_streams_.end()) {
     LOG(LS_ERROR) << "Receive stream for SSRC " << ssrc << "already exists.";
     return false;
@@ -1018,6 +1049,7 @@ bool WebRtcVideoChannel2::RemoveRecvStream(uint32 ssrc) {
     return false;
   }
 
+  rtc::CritScope stream_lock(&stream_crit_);
   std::map<uint32, WebRtcVideoReceiveStream*>::iterator stream =
       receive_streams_.find(ssrc);
   if (stream == receive_streams_.end()) {
@@ -1038,6 +1070,7 @@ bool WebRtcVideoChannel2::SetRenderer(uint32 ssrc, VideoRenderer* renderer) {
     return true;
   }
 
+  rtc::CritScope stream_lock(&stream_crit_);
   std::map<uint32, WebRtcVideoReceiveStream*>::iterator it =
       receive_streams_.find(ssrc);
   if (it == receive_streams_.end()) {
@@ -1054,6 +1087,7 @@ bool WebRtcVideoChannel2::GetRenderer(uint32 ssrc, VideoRenderer** renderer) {
     return *renderer != NULL;
   }
 
+  rtc::CritScope stream_lock(&stream_crit_);
   std::map<uint32, WebRtcVideoReceiveStream*>::iterator it =
       receive_streams_.find(ssrc);
   if (it == receive_streams_.end()) {
@@ -1073,6 +1107,7 @@ bool WebRtcVideoChannel2::GetStats(const StatsOptions& options,
 }
 
 void WebRtcVideoChannel2::FillSenderStats(VideoMediaInfo* video_media_info) {
+  rtc::CritScope stream_lock(&stream_crit_);
   for (std::map<uint32, WebRtcVideoSendStream*>::iterator it =
            send_streams_.begin();
        it != send_streams_.end();
@@ -1082,6 +1117,7 @@ void WebRtcVideoChannel2::FillSenderStats(VideoMediaInfo* video_media_info) {
 }
 
 void WebRtcVideoChannel2::FillReceiverStats(VideoMediaInfo* video_media_info) {
+  rtc::CritScope stream_lock(&stream_crit_);
   for (std::map<uint32, WebRtcVideoReceiveStream*>::iterator it =
            receive_streams_.begin();
        it != receive_streams_.end();
@@ -1099,6 +1135,7 @@ bool WebRtcVideoChannel2::SetCapturer(uint32 ssrc, VideoCapturer* capturer) {
   LOG(LS_INFO) << "SetCapturer: " << ssrc << " -> "
                << (capturer != NULL ? "(capturer)" : "NULL");
   assert(ssrc != 0);
+  rtc::CritScope stream_lock(&stream_crit_);
   if (send_streams_.find(ssrc) == send_streams_.end()) {
     LOG(LS_ERROR) << "No sending stream on ssrc " << ssrc;
     return false;
@@ -1175,6 +1212,7 @@ bool WebRtcVideoChannel2::MuteStream(uint32 ssrc, bool mute) {
   LOG(LS_VERBOSE) << "MuteStream: " << ssrc << " -> "
                   << (mute ? "mute" : "unmute");
   assert(ssrc != 0);
+  rtc::CritScope stream_lock(&stream_crit_);
   if (send_streams_.find(ssrc) == send_streams_.end()) {
     LOG(LS_ERROR) << "No sending stream on ssrc " << ssrc;
     return false;
@@ -1192,6 +1230,7 @@ bool WebRtcVideoChannel2::SetRecvRtpHeaderExtensions(
     return false;
 
   recv_rtp_extensions_ = FilterRtpExtensions(extensions);
+  rtc::CritScope stream_lock(&stream_crit_);
   for (std::map<uint32, WebRtcVideoReceiveStream*>::iterator it =
            receive_streams_.begin();
        it != receive_streams_.end();
@@ -1209,18 +1248,13 @@ bool WebRtcVideoChannel2::SetSendRtpHeaderExtensions(
     return false;
 
   send_rtp_extensions_ = FilterRtpExtensions(extensions);
+  rtc::CritScope stream_lock(&stream_crit_);
   for (std::map<uint32, WebRtcVideoSendStream*>::iterator it =
            send_streams_.begin();
        it != send_streams_.end();
        ++it) {
     it->second->SetRtpExtensions(send_rtp_extensions_);
   }
-  return true;
-}
-
-bool WebRtcVideoChannel2::SetStartSendBandwidth(int bps) {
-  // TODO(pbos): Implement.
-  LOG(LS_VERBOSE) << "SetStartSendBandwidth: " << bps;
   return true;
 }
 
@@ -1233,6 +1267,7 @@ bool WebRtcVideoChannel2::SetMaxSendBandwidth(int bps) {
 bool WebRtcVideoChannel2::SetOptions(const VideoOptions& options) {
   LOG(LS_VERBOSE) << "SetOptions: " << options.ToString();
   options_.SetAll(options);
+  rtc::CritScope stream_lock(&stream_crit_);
   for (std::map<uint32, WebRtcVideoSendStream*>::iterator it =
            send_streams_.begin();
        it != send_streams_.end();
@@ -1265,6 +1300,18 @@ void WebRtcVideoChannel2::OnMessage(rtc::Message* msg) {
   // Ignored.
 }
 
+void WebRtcVideoChannel2::OnLoadUpdate(Load load) {
+  rtc::CritScope stream_lock(&stream_crit_);
+  for (std::map<uint32, WebRtcVideoSendStream*>::iterator it =
+           send_streams_.begin();
+       it != send_streams_.end();
+       ++it) {
+    it->second->OnCpuResolutionRequest(load == kOveruse
+                                           ? CoordinatedVideoAdapter::DOWNGRADE
+                                           : CoordinatedVideoAdapter::UPGRADE);
+  }
+}
+
 bool WebRtcVideoChannel2::SendRtp(const uint8_t* data, size_t len) {
   rtc::Buffer packet(data, len, kMaxRtpPacketLen);
   return MediaChannel::SendPacket(&packet);
@@ -1276,6 +1323,7 @@ bool WebRtcVideoChannel2::SendRtcp(const uint8_t* data, size_t len) {
 }
 
 void WebRtcVideoChannel2::StartAllSendStreams() {
+  rtc::CritScope stream_lock(&stream_crit_);
   for (std::map<uint32, WebRtcVideoSendStream*>::iterator it =
            send_streams_.begin();
        it != send_streams_.end();
@@ -1285,6 +1333,7 @@ void WebRtcVideoChannel2::StartAllSendStreams() {
 }
 
 void WebRtcVideoChannel2::StopAllSendStreams() {
+  rtc::CritScope stream_lock(&stream_crit_);
   for (std::map<uint32, WebRtcVideoSendStream*>::iterator it =
            send_streams_.begin();
        it != send_streams_.end();
@@ -1303,15 +1352,18 @@ WebRtcVideoChannel2::WebRtcVideoSendStream::VideoSendStreamParameters::
 
 WebRtcVideoChannel2::WebRtcVideoSendStream::WebRtcVideoSendStream(
     webrtc::Call* call,
+    WebRtcVideoEncoderFactory* external_encoder_factory,
     WebRtcVideoEncoderFactory2* encoder_factory,
     const VideoOptions& options,
     const Settable<VideoCodecSettings>& codec_settings,
     const StreamParams& sp,
     const std::vector<webrtc::RtpExtension>& rtp_extensions)
     : call_(call),
+      external_encoder_factory_(external_encoder_factory),
       encoder_factory_(encoder_factory),
       stream_(NULL),
       parameters_(webrtc::VideoSendStream::Config(), options, codec_settings),
+      allocated_encoder_(NULL, webrtc::kVideoCodecUnknown, false),
       capturer_(NULL),
       sending_(false),
       muted_(false) {
@@ -1334,7 +1386,7 @@ WebRtcVideoChannel2::WebRtcVideoSendStream::~WebRtcVideoSendStream() {
   if (stream_ != NULL) {
     call_->DestroyVideoSendStream(stream_);
   }
-  delete parameters_.config.encoder_settings.encoder;
+  DestroyVideoEncoder(&allocated_encoder_);
 }
 
 static void SetWebRtcFrameToBlack(webrtc::I420VideoFrame* video_frame) {
@@ -1478,12 +1530,16 @@ void WebRtcVideoChannel2::WebRtcVideoSendStream::MuteStream(bool mute) {
 }
 
 bool WebRtcVideoChannel2::WebRtcVideoSendStream::DisconnectCapturer() {
-  rtc::CritScope cs(&lock_);
-  if (capturer_ == NULL) {
-    return false;
+  cricket::VideoCapturer* capturer;
+  {
+    rtc::CritScope cs(&lock_);
+    if (capturer_ == NULL) {
+      return false;
+    }
+    capturer = capturer_;
+    capturer_ = NULL;
   }
-  capturer_->SignalVideoFrame.disconnect(this);
-  capturer_ = NULL;
+  capturer->SignalVideoFrame.disconnect(this);
   return true;
 }
 
@@ -1497,11 +1553,60 @@ void WebRtcVideoChannel2::WebRtcVideoSendStream::SetOptions(
     parameters_.options = options;
   }
 }
+
 void WebRtcVideoChannel2::WebRtcVideoSendStream::SetCodec(
     const VideoCodecSettings& codec_settings) {
   rtc::CritScope cs(&lock_);
   SetCodecAndOptions(codec_settings, parameters_.options);
 }
+
+webrtc::VideoCodecType CodecTypeFromName(const std::string& name) {
+  if (CodecNameMatches(name, kVp8CodecName)) {
+    return webrtc::kVideoCodecVP8;
+  } else if (CodecNameMatches(name, kH264CodecName)) {
+    return webrtc::kVideoCodecH264;
+  }
+  return webrtc::kVideoCodecUnknown;
+}
+
+WebRtcVideoChannel2::WebRtcVideoSendStream::AllocatedEncoder
+WebRtcVideoChannel2::WebRtcVideoSendStream::CreateVideoEncoder(
+    const VideoCodec& codec) {
+  webrtc::VideoCodecType type = CodecTypeFromName(codec.name);
+
+  // Do not re-create encoders of the same type.
+  if (type == allocated_encoder_.type && allocated_encoder_.encoder != NULL) {
+    return allocated_encoder_;
+  }
+
+  if (external_encoder_factory_ != NULL) {
+    webrtc::VideoEncoder* encoder =
+        external_encoder_factory_->CreateVideoEncoder(type);
+    if (encoder != NULL) {
+      return AllocatedEncoder(encoder, type, true);
+    }
+  }
+
+  if (type == webrtc::kVideoCodecVP8) {
+    return AllocatedEncoder(
+        webrtc::VideoEncoder::Create(webrtc::VideoEncoder::kVp8), type, false);
+  }
+
+  // This shouldn't happen, we should not be trying to create something we don't
+  // support.
+  assert(false);
+  return AllocatedEncoder(NULL, webrtc::kVideoCodecUnknown, false);
+}
+
+void WebRtcVideoChannel2::WebRtcVideoSendStream::DestroyVideoEncoder(
+    AllocatedEncoder* encoder) {
+  if (encoder->external) {
+    external_encoder_factory_->DestroyVideoEncoder(encoder->encoder);
+  } else {
+    delete encoder->encoder;
+  }
+}
+
 void WebRtcVideoChannel2::WebRtcVideoSendStream::SetCodecAndOptions(
     const VideoCodecSettings& codec_settings,
     const VideoOptions& options) {
@@ -1517,10 +1622,8 @@ void WebRtcVideoChannel2::WebRtcVideoSendStream::SetCodecAndOptions(
                         VideoFormat::FpsToInterval(30),
                         FOURCC_I420);
 
-  webrtc::VideoEncoder* old_encoder =
-      parameters_.config.encoder_settings.encoder;
-  parameters_.config.encoder_settings.encoder =
-      encoder_factory_->CreateVideoEncoder(codec_settings.codec, options);
+  AllocatedEncoder new_encoder = CreateVideoEncoder(codec_settings.codec);
+  parameters_.config.encoder_settings.encoder = new_encoder.encoder;
   parameters_.config.encoder_settings.payload_name = codec_settings.codec.name;
   parameters_.config.encoder_settings.payload_type = codec_settings.codec.id;
   parameters_.config.rtp.fec = codec_settings.fec;
@@ -1544,7 +1647,10 @@ void WebRtcVideoChannel2::WebRtcVideoSendStream::SetCodecAndOptions(
   parameters_.options = options;
 
   RecreateWebRtcStream();
-  delete old_encoder;
+  if (allocated_encoder_.encoder != new_encoder.encoder) {
+    DestroyVideoEncoder(&allocated_encoder_);
+    allocated_encoder_ = new_encoder;
+  }
 }
 
 void WebRtcVideoChannel2::WebRtcVideoSendStream::SetRtpExtensions(
@@ -1676,6 +1782,21 @@ WebRtcVideoChannel2::WebRtcVideoSendStream::GetVideoSenderInfo() {
   info.rtt_ms = -1;
 
   return info;
+}
+
+void WebRtcVideoChannel2::WebRtcVideoSendStream::OnCpuResolutionRequest(
+    CoordinatedVideoAdapter::AdaptRequest adapt_request) {
+  rtc::CritScope cs(&lock_);
+  bool adapt_cpu;
+  parameters_.options.cpu_overuse_detection.Get(&adapt_cpu);
+  if (!adapt_cpu) {
+    return;
+  }
+  if (capturer_ == NULL || capturer_->video_adapter() == NULL) {
+    return;
+  }
+
+  capturer_->video_adapter()->OnCpuResolutionRequest(adapt_request);
 }
 
 void WebRtcVideoChannel2::WebRtcVideoSendStream::RecreateWebRtcStream() {
@@ -1934,8 +2055,21 @@ WebRtcVideoChannel2::FilterSupportedCodecs(
     const std::vector<WebRtcVideoChannel2::VideoCodecSettings>& mapped_codecs) {
   std::vector<VideoCodecSettings> supported_codecs;
   for (size_t i = 0; i < mapped_codecs.size(); ++i) {
-    if (encoder_factory_->SupportsCodec(mapped_codecs[i].codec)) {
-      supported_codecs.push_back(mapped_codecs[i]);
+    const VideoCodecSettings& codec = mapped_codecs[i];
+    if (CodecIsInternallySupported(codec.codec.name)) {
+      supported_codecs.push_back(codec);
+    }
+
+    if (external_encoder_factory_ == NULL) {
+      continue;
+    }
+    const std::vector<WebRtcVideoEncoderFactory::VideoCodec> external_codecs =
+        external_encoder_factory_->codecs();
+    for (size_t c = 0; c < external_codecs.size(); ++c) {
+      if (CodecNameMatches(codec.codec.name, external_codecs[c].name)) {
+        supported_codecs.push_back(codec);
+        break;
+      }
     }
   }
   return supported_codecs;

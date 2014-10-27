@@ -988,9 +988,6 @@ WebRtcVideoEngine::~WebRtcVideoEngine() {
   if (initialized_) {
     Terminate();
   }
-  if (encoder_factory_) {
-    encoder_factory_->RemoveObserver(this);
-  }
   tracing_->SetTraceCallback(NULL);
   // Test to see if the media processor was deregistered properly.
   ASSERT(SignalMediaFrame.is_empty());
@@ -1116,11 +1113,21 @@ bool WebRtcVideoEngine::SetDefaultCodec(const VideoCodec& codec) {
 
 WebRtcVideoMediaChannel* WebRtcVideoEngine::CreateChannel(
     VoiceMediaChannel* voice_channel) {
+  return CreateChannel(VideoOptions(), voice_channel);
+}
+
+WebRtcVideoMediaChannel* WebRtcVideoEngine::CreateChannel(
+    const VideoOptions& options,
+    VoiceMediaChannel* voice_channel) {
   WebRtcVideoMediaChannel* channel =
       new WebRtcVideoMediaChannel(this, voice_channel);
   if (!channel->Init()) {
     delete channel;
-    channel = NULL;
+    return NULL;
+  }
+
+  if (!channel->SetOptions(options)) {
+    LOG(LS_WARNING) << "Failed to set options while creating channel.";
   }
   return channel;
 }
@@ -1539,21 +1546,8 @@ void WebRtcVideoEngine::SetExternalEncoderFactory(
   if (encoder_factory_ == encoder_factory)
     return;
 
-  if (encoder_factory_) {
-    encoder_factory_->RemoveObserver(this);
-  }
   encoder_factory_ = encoder_factory;
-  if (encoder_factory_) {
-    encoder_factory_->AddObserver(this);
-  }
 
-  // Invoke OnCodecAvailable() here in case the list of codecs is already
-  // available when the encoder factory is installed. If not the encoder
-  // factory will invoke the callback later when the codecs become available.
-  OnCodecsAvailable();
-}
-
-void WebRtcVideoEngine::OnCodecsAvailable() {
   // Rebuild codec list while reapplying the current default codec format.
   VideoCodec max_codec(kVideoCodecPrefs[0].payload_type,
                        kVideoCodecPrefs[0].name,
@@ -2904,25 +2898,6 @@ int WebRtcVideoMediaChannel::GetRtpSendTimeExtnId() const {
   return -1;
 }
 
-bool WebRtcVideoMediaChannel::SetStartSendBandwidth(int bps) {
-  LOG(LS_INFO) << "WebRtcVideoMediaChannel::SetStartSendBandwidth";
-
-  if (!send_codec_) {
-    LOG(LS_INFO) << "The send codec has not been set up yet";
-    return true;
-  }
-
-  // On success, SetSendCodec() will reset |send_start_bitrate_| to |bps/1000|,
-  // by calling SanitizeBitrates.  That method will also clamp the
-  // start bitrate between min and max, consistent with the override behavior
-  // in SetMaxSendBandwidth.
-  webrtc::VideoCodec new_codec = *send_codec_;
-  if (BitrateIsSet(bps)) {
-    new_codec.startBitrate = bps / 1000;
-  }
-  return SetSendCodec(new_codec);
-}
-
 bool WebRtcVideoMediaChannel::SetMaxSendBandwidth(int bps) {
   LOG(LS_INFO) << "WebRtcVideoMediaChannel::SetMaxSendBandwidth";
 
@@ -2987,24 +2962,6 @@ bool WebRtcVideoMediaChannel::SetOptions(const VideoOptions &options) {
       return false;
     }
     LogSendCodecChange("SetOptions()");
-  }
-
-  bool enable_leaky_bucket;
-  if (Changed(options.video_leaky_bucket,
-              original.video_leaky_bucket,
-              &enable_leaky_bucket)) {
-    LOG(LS_INFO) << "Leaky bucket is enabled? " << enable_leaky_bucket;
-    for (SendChannelMap::iterator it = send_channels_.begin();
-        it != send_channels_.end(); ++it) {
-      // TODO(holmer): This API will be removed as we move to the new
-      // webrtc::Call API. We should clean up this experiment when that is
-      // happening.
-      if (engine()->vie()->rtp()->SetTransmissionSmoothingStatus(
-          it->second->channel_id(), enable_leaky_bucket) != 0) {
-        LOG_RTCERR2(SetTransmissionSmoothingStatus, it->second->channel_id(),
-                    enable_leaky_bucket);
-      }
-    }
   }
 
   int buffer_latency;
@@ -3534,12 +3491,10 @@ bool WebRtcVideoMediaChannel::ConfigureSending(int channel_id,
     return false;
   }
 
-  if (options_.video_leaky_bucket.GetWithDefaultIfUnset(true)) {
-    if (engine()->vie()->rtp()->SetTransmissionSmoothingStatus(channel_id,
-                                                               true) != 0) {
-      LOG_RTCERR2(SetTransmissionSmoothingStatus, channel_id, true);
-      return false;
-    }
+  if (engine()->vie()->rtp()->SetTransmissionSmoothingStatus(channel_id,
+                                                             true) != 0) {
+    LOG_RTCERR2(SetTransmissionSmoothingStatus, channel_id, true);
+    return false;
   }
 
   int buffer_latency =
@@ -3936,7 +3891,6 @@ bool WebRtcVideoMediaChannel::MaybeResetVieSendCodec(
   }
   int screencast_min_bitrate =
       options_.screencast_min_bitrate.GetWithDefaultIfUnset(0);
-  bool leaky_bucket = options_.video_leaky_bucket.GetWithDefaultIfUnset(true);
   StreamParams* send_params = send_channel->stream_params();
   bool reset_send_codec =
     target_width != cur_width || target_height != cur_height;
@@ -3971,18 +3925,12 @@ bool WebRtcVideoMediaChannel::MaybeResetVieSendCodec(
     if (is_screencast) {
       engine()->vie()->rtp()->SetMinTransmitBitrate(channel_id,
                                                     screencast_min_bitrate);
-      // If screencast and min bitrate set, force enable pacer.
-      if (screencast_min_bitrate > 0) {
-        engine()->vie()->rtp()->SetTransmissionSmoothingStatus(channel_id,
-                                                               true);
-      }
     } else {
       // In case of switching from screencast to regular capture, set
       // min bitrate padding and pacer back to defaults.
       engine()->vie()->rtp()->SetMinTransmitBitrate(channel_id, 0);
-      engine()->vie()->rtp()->SetTransmissionSmoothingStatus(channel_id,
-                                                             leaky_bucket);
     }
+    engine()->vie()->rtp()->SetTransmissionSmoothingStatus(channel_id, true);
     // TODO(sriniv): SetSendCodec already sets ssrc's like below.
     // Consider removing.
     if (send_params) {
