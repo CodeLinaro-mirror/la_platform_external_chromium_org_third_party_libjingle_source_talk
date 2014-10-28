@@ -419,10 +419,11 @@ WebRtcVideoChannel2* WebRtcVideoEngine2::CreateChannel(
   assert(initialized_);
   LOG(LS_INFO) << "CreateChannel: "
                << (voice_channel != NULL ? "With" : "Without")
-               << " voice channel.";
+               << " voice channel. Options: " << options.ToString();
   WebRtcVideoChannel2* channel =
       new WebRtcVideoChannel2(call_factory_,
                               voice_channel,
+                              options,
                               external_encoder_factory_,
                               external_decoder_factory_,
                               GetVideoEncoderFactory());
@@ -430,7 +431,6 @@ WebRtcVideoChannel2* WebRtcVideoEngine2::CreateChannel(
     delete channel;
     return NULL;
   }
-  channel->SetOptions(options);
   channel->SetRecvCodecs(video_codecs_);
   return channel;
 }
@@ -745,6 +745,7 @@ class WebRtcVideoRenderFrame : public VideoFrame {
 WebRtcVideoChannel2::WebRtcVideoChannel2(
     WebRtcCallFactory* call_factory,
     VoiceMediaChannel* voice_channel,
+    const VideoOptions& options,
     WebRtcVideoEncoderFactory* external_encoder_factory,
     WebRtcVideoDecoderFactory* external_decoder_factory,
     WebRtcVideoEncoderFactory2* encoder_factory)
@@ -753,15 +754,21 @@ WebRtcVideoChannel2::WebRtcVideoChannel2(
       external_decoder_factory_(external_decoder_factory),
       encoder_factory_(encoder_factory) {
   // TODO(pbos): Connect the video and audio with |voice_channel|.
+  SetDefaultOptions();
+  options_.SetAll(options);
   webrtc::Call::Config config(this);
   config.overuse_callback = this;
+
+  // Set start bitrate for the call. A default is provided by SetDefaultOptions.
+  int start_bitrate_kbps;
+  options_.video_start_bitrate.Get(&start_bitrate_kbps);
+  config.stream_start_bitrate_bps = start_bitrate_kbps * 1000;
+
   call_.reset(call_factory->CreateCall(config));
 
   rtcp_receiver_report_ssrc_ = kDefaultRtcpReceiverReportSsrc;
   sending_ = false;
   default_send_ssrc_ = 0;
-
-  SetDefaultOptions();
 }
 
 void WebRtcVideoChannel2::SetDefaultOptions() {
@@ -769,6 +776,9 @@ void WebRtcVideoChannel2::SetDefaultOptions() {
   options_.suspend_below_min_bitrate.Set(false);
   options_.use_payload_padding.Set(false);
   options_.video_noise_reduction.Set(true);
+  options_.video_start_bitrate.Set(
+      webrtc::Call::Config::kDefaultStartBitrateBps / 1000);
+  options_.screencast_min_bitrate.Set(0);
 }
 
 WebRtcVideoChannel2::~WebRtcVideoChannel2() {
@@ -1284,12 +1294,13 @@ void WebRtcVideoChannel2::SetInterface(NetworkInterface* iface) {
                           rtc::Socket::OPT_RCVBUF,
                           kVideoRtpBufferSize);
 
-  // TODO(sriniv): Remove or re-enable this.
-  // As part of b/8030474, send-buffer is size now controlled through
-  // portallocator flags.
-  // network_interface_->SetOption(NetworkInterface::ST_RTP,
-  //                              rtc::Socket::OPT_SNDBUF,
-  //                              kVideoRtpBufferSize);
+  // Speculative change to increase the outbound socket buffer size.
+  // In b/15152257, we are seeing a significant number of packets discarded
+  // due to lack of socket buffer space, although it's not yet clear what the
+  // ideal value should be.
+  MediaChannel::SetOption(NetworkInterface::ST_RTP,
+                          rtc::Socket::OPT_SNDBUF,
+                          kVideoRtpBufferSize);
 }
 
 void WebRtcVideoChannel2::UpdateAspectRatio(int ratio_w, int ratio_h) {
@@ -1663,29 +1674,46 @@ void WebRtcVideoChannel2::WebRtcVideoSendStream::SetRtpExtensions(
 void WebRtcVideoChannel2::WebRtcVideoSendStream::SetDimensions(
     int width,
     int height,
-    bool override_max) {
+    bool is_screencast) {
+  if (last_dimensions_.width == width && last_dimensions_.height == height &&
+      last_dimensions_.is_screencast == is_screencast) {
+    // Configured using the same parameters, do not reconfigure.
+    return;
+  }
+
+  last_dimensions_.width = width;
+  last_dimensions_.height = height;
+  last_dimensions_.is_screencast = is_screencast;
+
   assert(!parameters_.encoder_config.streams.empty());
   LOG(LS_VERBOSE) << "SetDimensions: " << width << "x" << height;
 
   VideoCodecSettings codec_settings;
   parameters_.codec_settings.Get(&codec_settings);
   // Restrict dimensions according to codec max.
-  if (!override_max) {
+  if (!is_screencast) {
     if (codec_settings.codec.width < width)
       width = codec_settings.codec.width;
     if (codec_settings.codec.height < height)
       height = codec_settings.codec.height;
   }
 
-  if (parameters_.encoder_config.streams.back().width == width &&
-      parameters_.encoder_config.streams.back().height == height) {
-    return;
-  }
-
   webrtc::VideoEncoderConfig encoder_config = parameters_.encoder_config;
   encoder_config.encoder_specific_settings =
       encoder_factory_->CreateVideoEncoderSettings(codec_settings.codec,
                                                    parameters_.options);
+
+  if (is_screencast) {
+    int screencast_min_bitrate_kbps;
+    parameters_.options.screencast_min_bitrate.Get(
+        &screencast_min_bitrate_kbps);
+    encoder_config.min_transmit_bitrate_bps =
+        screencast_min_bitrate_kbps * 1000;
+    encoder_config.content_type = webrtc::VideoEncoderConfig::kScreenshare;
+  } else {
+    encoder_config.min_transmit_bitrate_bps = 0;
+    encoder_config.content_type = webrtc::VideoEncoderConfig::kRealtimeVideo;
+  }
 
   VideoCodec codec = codec_settings.codec;
   codec.width = width;

@@ -27,32 +27,15 @@
 
 package org.appspot.apprtc;
 
-import android.content.Context;
-import android.graphics.Point;
-import android.opengl.GLSurfaceView;
+import android.os.Bundle;
+import android.preference.PreferenceFragment;
 
-public class AppRTCGLView extends GLSurfaceView {
-  private Point screenDimensions;
-
-  public AppRTCGLView(Context c, Point screenDimensions) {
-    super(c);
-    this.screenDimensions = screenDimensions;
-  }
-
-  public void updateDisplaySize(Point screenDimensions) {
-    this.screenDimensions = screenDimensions;
-  }
+public class SettingsFragment extends PreferenceFragment {
 
   @Override
-  protected void onMeasure(int unusedX, int unusedY) {
-    // Go big or go home!
-    setMeasuredDimension(screenDimensions.x, screenDimensions.y);
-  }
-
-  @Override
-  protected void onAttachedToWindow() {
-    super.onAttachedToWindow();
-    setSystemUiVisibility(SYSTEM_UI_FLAG_HIDE_NAVIGATION |
-        SYSTEM_UI_FLAG_FULLSCREEN | SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+  public void onCreate(Bundle savedInstanceState) {
+    super.onCreate(savedInstanceState);
+    // Load the preferences from an XML resource
+    addPreferencesFromResource(R.xml.preferences);
   }
 }
