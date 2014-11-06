@@ -211,7 +211,9 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
                             public webrtc::LoadObserver {
  public:
   WebRtcVideoChannel2(WebRtcCallFactory* call_factory,
+                      WebRtcVoiceEngine* voice_engine,
                       VoiceMediaChannel* voice_channel,
+                      const VideoOptions& options,
                       WebRtcVideoEncoderFactory* external_encoder_factory,
                       WebRtcVideoDecoderFactory* external_decoder_factory,
                       WebRtcVideoEncoderFactory2* encoder_factory);
@@ -274,6 +276,7 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
  private:
   void ConfigureReceiverRtp(webrtc::VideoReceiveStream::Config* config,
                             const StreamParams& sp) const;
+  bool CodecIsExternallySupported(const std::string& name) const;
 
   struct VideoCodecSettings {
     VideoCodecSettings();
@@ -345,6 +348,13 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
       bool external;
     };
 
+    struct LastDimensions {
+      LastDimensions() : width(-1), height(-1), is_screencast(false) {}
+      int width;
+      int height;
+      bool is_screencast;
+    };
+
     AllocatedEncoder CreateVideoEncoder(const VideoCodec& codec)
         EXCLUSIVE_LOCKS_REQUIRED(lock_);
     void DestroyVideoEncoder(AllocatedEncoder* encoder);
@@ -352,8 +362,7 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
                             const VideoOptions& options)
         EXCLUSIVE_LOCKS_REQUIRED(lock_);
     void RecreateWebRtcStream() EXCLUSIVE_LOCKS_REQUIRED(lock_);
-    // When |override_max| is false constrain width/height to codec dimensions.
-    void SetDimensions(int width, int height, bool override_max)
+    void SetDimensions(int width, int height, bool is_screencast)
         EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
     webrtc::Call* const call_;
@@ -364,6 +373,7 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
     webrtc::VideoSendStream* stream_ GUARDED_BY(lock_);
     VideoSendStreamParameters parameters_ GUARDED_BY(lock_);
     AllocatedEncoder allocated_encoder_ GUARDED_BY(lock_);
+    LastDimensions last_dimensions_ GUARDED_BY(lock_);
 
     VideoCapturer* capturer_ GUARDED_BY(lock_);
     bool sending_ GUARDED_BY(lock_);
@@ -381,6 +391,7 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
    public:
     WebRtcVideoReceiveStream(
         webrtc::Call*,
+        WebRtcVideoDecoderFactory* external_decoder_factory,
         const webrtc::VideoReceiveStream::Config& config,
         const std::vector<VideoCodecSettings>& recv_codecs);
     ~WebRtcVideoReceiveStream();
@@ -397,13 +408,31 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
     VideoReceiverInfo GetVideoReceiverInfo();
 
    private:
+    struct AllocatedDecoder {
+      AllocatedDecoder(webrtc::VideoDecoder* decoder,
+                       webrtc::VideoCodecType type,
+                       bool external)
+          : decoder(decoder), type(type), external(external) {}
+      webrtc::VideoDecoder* decoder;
+      webrtc::VideoCodecType type;
+      bool external;
+    };
+
     void SetSize(int width, int height);
     void RecreateWebRtcStream();
+
+    AllocatedDecoder CreateOrReuseVideoDecoder(
+        std::vector<AllocatedDecoder>* old_decoder,
+        const VideoCodec& codec);
+    void ClearDecoders(std::vector<AllocatedDecoder>* allocated_decoders);
 
     webrtc::Call* const call_;
 
     webrtc::VideoReceiveStream* stream_;
     webrtc::VideoReceiveStream::Config config_;
+
+    WebRtcVideoDecoderFactory* const external_decoder_factory_;
+    std::vector<AllocatedDecoder> allocated_decoders_;
 
     rtc::CriticalSection renderer_lock_;
     cricket::VideoRenderer* renderer_ GUARDED_BY(renderer_lock_);
@@ -423,7 +452,7 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
   static std::vector<VideoCodecSettings> MapCodecs(
       const std::vector<VideoCodec>& codecs);
   std::vector<VideoCodecSettings> FilterSupportedCodecs(
-      const std::vector<VideoCodecSettings>& mapped_codecs);
+      const std::vector<VideoCodecSettings>& mapped_codecs) const;
 
   void FillSenderStats(VideoMediaInfo* info);
   void FillReceiverStats(VideoMediaInfo* info);
@@ -449,6 +478,7 @@ class WebRtcVideoChannel2 : public rtc::MessageHandler,
   Settable<VideoCodecSettings> send_codec_;
   std::vector<webrtc::RtpExtension> send_rtp_extensions_;
 
+  VoiceMediaChannel* const voice_channel_;
   WebRtcVideoEncoderFactory* const external_encoder_factory_;
   WebRtcVideoDecoderFactory* const external_decoder_factory_;
   WebRtcVideoEncoderFactory2* const encoder_factory_;

@@ -41,7 +41,8 @@ class FakeVideoSendStream : public webrtc::VideoSendStream,
  public:
   FakeVideoSendStream(const webrtc::VideoSendStream::Config& config,
                       const webrtc::VideoEncoderConfig& encoder_config);
-  webrtc::VideoSendStream::Config GetConfig();
+  webrtc::VideoSendStream::Config GetConfig() const;
+  webrtc::VideoEncoderConfig GetEncoderConfig() const;
   std::vector<webrtc::VideoStream> GetVideoStreams();
 
   bool IsSending() const;
@@ -86,7 +87,6 @@ class FakeVideoReceiveStream : public webrtc::VideoReceiveStream {
 
   virtual void Start() OVERRIDE;
   virtual void Stop() OVERRIDE;
-  virtual void GetCurrentReceiveCodec(webrtc::VideoCodec* codec);
 
   webrtc::VideoReceiveStream::Config config_;
   bool receiving_;
